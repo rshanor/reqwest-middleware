@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Make timeout and incomplete-response retry tests reliable on slow runners.
+- Retry requests that fail with an I/O `BrokenPipe` or with hyper's `DispatchGone` ("dispatch task is gone"). Both mean the connection died before a response arrived, like the `ConnectionReset` and `IncompleteMessage` errors that are already retried.
 
 ## [0.9.1](https://github.com/TrueLayer/reqwest-middleware/compare/reqwest-retry-v0.9.0...reqwest-retry-v0.9.1) - 2026-02-05
 

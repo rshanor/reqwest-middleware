@@ -348,3 +348,96 @@ async fn assert_retry_on_connection_reset_by_peer() {
 
     assert_eq!(resp.status(), 200);
 }
+
+/// A pooled connection's task is dropped while it owns an in-flight request,
+/// which hyper reports as `hyper::Error(User(DispatchGone))` ("dispatch task is
+/// gone"). The request never got a response, so a retry on a new connection
+/// should succeed.
+///
+/// The connection task runs on a separate runtime that is shut down once the
+/// server has received the second request, which drops the task mid-flight.
+#[test]
+fn assert_retry_on_dispatch_gone() {
+    use std::sync::mpsc;
+    use tokio::net::TcpListener;
+
+    let server_rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = server_rt
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Signals that the server holds a request it will never answer.
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let requests = Arc::new(AtomicU32::new(0));
+    let server_requests = requests.clone();
+    server_rt.spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let requests = server_requests.clone();
+            let held_tx = held_tx.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    if requests.fetch_add(1, Ordering::SeqCst) == 1 {
+                        // Hold the second request open forever.
+                        held_tx.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let client = ClientBuilder::new(Client::builder().build().unwrap())
+        .with(RetryTransientMiddleware::new_with_policy(
+            ExponentialBackoff::builder()
+                .retry_bounds(
+                    std::time::Duration::from_millis(30),
+                    std::time::Duration::from_millis(100),
+                )
+                .build_with_max_retries(3),
+        ))
+        .build();
+    let url = format!("http://{addr}/foo");
+
+    // Request 1 opens a keep-alive connection whose task runs on `conn_rt`.
+    let conn_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let resp = conn_rt.block_on(client.get(&url).send()).unwrap();
+    assert_eq!(resp.status(), 200);
+    drop(resp);
+
+    // Request 2 reuses that connection from another runtime.
+    let request_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let in_flight = request_rt.spawn({
+        let client = client.clone();
+        let url = url.clone();
+        async move { client.get(&url).send().await }
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server never received the second request");
+    // Drop the connection task while it owns request 2.
+    conn_rt.shutdown_background();
+
+    let resp = request_rt
+        .block_on(in_flight)
+        .unwrap()
+        .expect("call failed");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+}
