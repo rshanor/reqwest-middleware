@@ -162,7 +162,13 @@ pub fn default_on_request_error(error: &reqwest::Error) -> Option<Retryable> {
             // We can safely retry the call, hence marking this error as [`Retryable::Transient`].
             // Instead hyper::Error(Canceled) is raised when the connection is
             // gracefully closed on the server side.
-            if hyper_error.is_incomplete_message() || hyper_error.is_canceled() {
+            // hyper::Error(User(DispatchGone)) is raised when the task that
+            // drives the connection is dropped while it owns the request, so
+            // the request never got a response. A new connection can succeed.
+            if hyper_error.is_incomplete_message()
+                || hyper_error.is_canceled()
+                || is_dispatch_gone(hyper_error)
+            {
                 Some(Retryable::Transient)
 
             // Try and downcast the hyper error to io::Error if that is the
@@ -188,11 +194,22 @@ pub fn default_on_request_error(error: &reqwest::Error) -> Option<Retryable> {
 #[cfg(not(target_arch = "wasm32"))]
 fn classify_io_error(error: &std::io::Error) -> Retryable {
     match error.kind() {
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
-            Retryable::Transient
-        }
+        // A broken pipe means the peer closed the connection while the request
+        // was being written, the write-side counterpart of a reset.
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe => Retryable::Transient,
         _ => Retryable::Fatal,
     }
+}
+
+/// Returns true for `hyper::Error(User(DispatchGone))`.
+///
+/// hyper has no public accessor for this kind, so match its description,
+/// which is what hyper's `Display` writes (the cause is only in `source()`).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_dispatch_gone(error: &hyper::Error) -> bool {
+    error.is_user() && error.to_string() == "dispatch task is gone"
 }
 
 /// Downcasts the given err source into T.
@@ -210,4 +227,26 @@ fn get_source_error_type<T: std::error::Error + 'static>(
         source = err.source();
     }
     None
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn classify_io_error_retries_broken_pipe() {
+        assert!(classify_io_error(&IoError::from(ErrorKind::BrokenPipe)) == Retryable::Transient);
+    }
+
+    #[test]
+    fn classify_io_error_keeps_other_errors_fatal() {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::Other,
+        ] {
+            assert!(classify_io_error(&IoError::from(kind)) == Retryable::Fatal);
+        }
+    }
 }
